@@ -1,0 +1,122 @@
+name: Build Debug APK (arm64)
+
+on:
+  push:
+    branches: ['debug-apk/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Fetch vendored binaries
+        uses: ./.github/actions/fetch-vendored-binaries
+        with:
+          groups: android
+
+      - name: Resolve shared release sequence
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_SEQUENCE=$(bash tool/release_sequence.sh)
+          if ! [[ "$RELEASE_SEQUENCE" =~ ^[0-9]+$ ]] || [ "$RELEASE_SEQUENCE" -le 0 ]; then
+            echo "::error title=Invalid release sequence::Expected positive git rev-list count, got $RELEASE_SEQUENCE"
+            exit 1
+          fi
+          echo "RELEASE_SEQUENCE=$RELEASE_SEQUENCE" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: 'zulu'
+          java-version: '21'
+
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version: '3.50.0'
+          cache: true
+
+      - uses: ./.github/actions/pdfium-hook-cache
+        with:
+          purpose: android
+
+      - name: Remove local proxy from gradle.properties
+        working-directory: fushi/android
+        run: |
+          sed -i '/systemProp\.http\.proxyHost/d' gradle.properties
+          sed -i '/systemProp\.http\.proxyPort/d' gradle.properties
+          sed -i '/systemProp\.https\.proxyHost/d' gradle.properties
+          sed -i '/systemProp\.https\.proxyPort/d' gradle.properties
+          sed -i '/systemProp\.http\.nonProxyHosts/d' gradle.properties
+
+      - name: Provide baked-in secret stubs
+        uses: ./.github/actions/provide-baked-secrets
+        with:
+          google-oauth-client-secret: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+          dandanplay-app-id: ${{ secrets.DANDANPLAY_APP_ID }}
+          dandanplay-app-secret: ${{ secrets.DANDANPLAY_APP_SECRET }}
+          tmdb-api-key: ${{ secrets.TMDB_API_KEY }}
+          opensubtitles-api-key: ${{ secrets.OPENSUBTITLES_API_KEY }}
+          acoustid-api-key: ${{ secrets.ACOUSTID_API_KEY }}
+
+      - name: Cache Gradle caches
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/caches/journal-1
+            ~/.gradle/wrapper/dists
+          key: ${{ runner.os }}-gradle-v2-${{ hashFiles('fushi/android/**/*.gradle*', 'fushi/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-v2-
+
+      - name: Remove aliyun mirrors from gradle files
+        working-directory: fushi/android
+        run: |
+          sed -i "/maven.*aliyun/d" build.gradle
+          sed -i "/maven.*aliyun/d" settings.gradle
+
+      - name: Patched pub packages + Flutter SDK patches (before pub get)
+        run: |
+          chmod +x ci/apply-patches.sh
+          bash ci/apply-patches.sh
+
+      - name: Flutter pub get
+        working-directory: fushi
+        run: flutter pub get
+
+      - name: Generate i18n
+        env:
+          FUSHI_CI_EFFECT: none
+        uses: ./.github/actions/gen-i18n
+
+      - name: Generate Flutter GPU shader bundles
+        env:
+          FUSHI_CI_EFFECT: none
+        uses: ./.github/actions/gen-shader-bundles
+
+      - name: Build required Android native libraries (arm64-v8a)
+        uses: ./.github/actions/android-native-libs
+        with:
+          abis: arm64-v8a
+
+      - name: Build debug APK (arm64)
+        working-directory: fushi
+        run: >-
+          flutter build apk --debug --target-platform android-arm64
+          --build-number "$RELEASE_SEQUENCE"
+
+      - name: Upload debug APK artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fushi-debug-arm64-apk
+          path: fushi/build/app/outputs/flutter-apk/*.apk
+          retention-days: 14
+          if-no-files-found: error
